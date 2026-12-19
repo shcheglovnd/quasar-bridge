@@ -120,8 +120,11 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	if cfg.LLMAPI == "" {
 		cfg.LLMAPI = "chat_completions"
 	}
-	if cfg.LLMAPI != "chat_completions" && cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-		return cfg, errors.New("llm_api must be chat_completions, responses or chatgpt")
+	if cfg.LLMAPI != "chat_completions" && cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" && cfg.LLMAPI != "gemini" {
+		return cfg, errors.New("llm_api must be chat_completions, responses, chatgpt or gemini")
+	}
+	if cfg.LLMAPI == "gemini" && cfg.LLMBaseURL == "" {
+		cfg.LLMBaseURL = llm.DefaultGeminiBaseURL
 	}
 	if cfg.LLMAPI == "chatgpt" {
 		if cfg.LLMBaseURL == "" {
@@ -152,8 +155,8 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		return cfg, errors.New("llm_max_output_tokens must be positive")
 	}
 	if cfg.LLMReasoningEffort != "" {
-		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-			return cfg, errors.New("llm_reasoning_effort requires llm_api responses or chatgpt")
+		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" && cfg.LLMAPI != "gemini" {
+			return cfg, errors.New("llm_reasoning_effort requires llm_api responses, chatgpt or gemini")
 		}
 		if !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, cfg.LLMReasoningEffort) {
 			return cfg, errors.New("invalid llm_reasoning_effort")
@@ -162,8 +165,8 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	if len(cfg.LLMHostedTools) == 0 {
 		cfg.LLMHostedTools = nil
 	} else {
-		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" {
-			return cfg, errors.New("llm_hosted_tools requires llm_api responses or chatgpt")
+		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" && cfg.LLMAPI != "gemini" {
+			return cfg, errors.New("llm_hosted_tools requires llm_api responses, chatgpt or gemini")
 		}
 		seen := make(map[string]bool, len(cfg.LLMHostedTools))
 		for _, name := range cfg.LLMHostedTools {

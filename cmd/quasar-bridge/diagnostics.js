@@ -27,7 +27,7 @@ const settingLabels = {
 };
 const enumSettings = {
   mode: [["hybrid", "Гибридный"], ["observe", "Наблюдение"]],
-  llm_api: [["chat_completions", "Chat Completions"], ["responses", "Responses"], ["chatgpt", "ChatGPT"]],
+  llm_api: [["chat_completions", "Chat Completions"], ["responses", "Responses"], ["chatgpt", "ChatGPT"], ["gemini", "Google Gemini"]],
   llm_reasoning_effort: [["", "По умолчанию"], ["none", "Без рассуждения"], ["minimal", "Минимальное"], ["low", "Низкое"], ["medium", "Среднее"], ["high", "Высокое"], ["xhigh", "Очень высокое"], ["max", "Максимальное"]],
   "routing.default_route": [["classify", "Классификатор"], ["yandex", "Алиса"], ["llm", "Модель"], ["home", "Умный дом"]],
   "routing.classifier.on_error": [["yandex", "Алиса"], ["llm", "Модель"], ["home", "Умный дом"]]

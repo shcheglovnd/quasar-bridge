@@ -21,6 +21,7 @@ func TestReadConfigLLMAPISettings(t *testing.T) {
 	}{
 		{"defaults", `{}`, "chat_completions", "", 4096, 0},
 		{"responses", `{"llm_api":"responses","llm_reasoning_effort":"low","llm_max_output_tokens":8000,"llm_hosted_tools":["web_search","code_interpreter"]}`, "responses", "low", 8000, 2},
+		{"gemini", `{"llm_api":"gemini","llm_model":"gemini-helium","llm_max_output_tokens":4096,"llm_hosted_tools":["web_search"]}`, "gemini", "", 4096, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := readConfig(configFile(t, tc.body))

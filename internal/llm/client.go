@@ -106,6 +106,9 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []Tool) (Me
 // Gemini. Let the model request tools and return its own signed calls instead.
 // Ordinary Chat Completions and Responses clients keep their existing prefetch.
 func (c *Client) AllowsToolPrefetch() bool {
+	if c.API == "gemini" {
+		return false
+	}
 	if c.API != "" && c.API != "chat_completions" {
 		return true
 	}
@@ -134,6 +137,11 @@ func (c *Client) chat(ctx context.Context, messages []Message, structured bool, 
 			return Message{}, errors.New("LLM chat parameters require chat_completions API")
 		}
 		m, err = c.responses(ctx, messages, structured, tools)
+	case "gemini":
+		if len(c.ChatParameters) > 0 {
+			return Message{}, errors.New("LLM chat parameters require chat_completions API")
+		}
+		m, err = c.gemini(ctx, messages, structured, tools)
 	default:
 		return Message{}, errors.New("unsupported LLM API")
 	}
@@ -206,6 +214,9 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	baseURL, apiKey := c.BaseURL, c.APIKey
+	if c.API == "gemini" && strings.TrimSpace(baseURL) == "" {
+		baseURL = DefaultGeminiBaseURL
+	}
 	if c.API == "chatgpt" {
 		if baseURL != "" && strings.TrimRight(baseURL, "/") != "https://api.openai.com/v1" {
 			return nil, errors.New("ChatGPT requires the official OpenAI endpoint")
@@ -236,7 +247,11 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		if c.API == "gemini" {
+			req.Header.Set("x-goog-api-key", apiKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 	hc := c.HTTP
 	if hc == nil {

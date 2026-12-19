@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -28,6 +29,10 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	baseURL, token := strings.TrimRight(c.BaseURL, "/"), c.APIKey
 	switch c.API {
 	case "", "chat_completions", "responses":
+	case "gemini":
+		if baseURL == "" {
+			baseURL = DefaultGeminiBaseURL
+		}
 	case "chatgpt":
 		if baseURL != "" && baseURL != "https://api.openai.com/v1" {
 			return nil, errors.New("ChatGPT requires the official OpenAI endpoint")
@@ -57,7 +62,11 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		if c.API == "gemini" {
+			req.Header.Set("x-goog-api-key", token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 	}
 	hc := c.HTTP
 	if hc == nil {
@@ -97,11 +106,13 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		return nil, errors.New("LLM model catalog exceeded size limit")
 	}
 	type entry struct {
-		ID          string `json:"id"`
-		Slug        string `json:"slug"`
-		Name        string `json:"name"`
-		DisplayName string `json:"display_name"`
-		Visibility  string `json:"visibility"`
+		ID                         string   `json:"id"`
+		Slug                       string   `json:"slug"`
+		Name                       string   `json:"name"`
+		DisplayName                string   `json:"display_name"`
+		CamelDisplayName           string   `json:"displayName"`
+		Visibility                 string   `json:"visibility"`
+		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 	}
 	var catalog struct {
 		Data   []entry `json:"data"`
@@ -111,18 +122,24 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		return nil, errors.New("invalid LLM model catalog")
 	}
 	entries := catalog.Data
-	if c.API == "chatgpt" {
+	if c.API == "chatgpt" || c.API == "gemini" {
 		entries = catalog.Models
 	}
 	models := make([]Model, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
 	for _, item := range entries {
 		id := item.ID
-		if c.API == "chatgpt" {
+		switch c.API {
+		case "chatgpt":
 			if item.Visibility != "list" {
 				continue
 			}
 			id = item.Slug
+		case "gemini":
+			if len(item.SupportedGenerationMethods) > 0 && !slices.Contains(item.SupportedGenerationMethods, "generateContent") {
+				continue
+			}
+			id = strings.TrimPrefix(item.Name, "models/")
 		}
 		if !validModelID(id) {
 			return nil, errors.New("LLM model catalog contains an invalid model ID")
@@ -131,7 +148,11 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 			continue
 		}
 		seen[id] = true
-		models = append(models, Model{ID: id, Name: cmp.Or(item.Name, item.DisplayName, id)})
+		label := cmp.Or(item.CamelDisplayName, item.Name, item.DisplayName, id)
+		if c.API == "gemini" {
+			label = cmp.Or(item.CamelDisplayName, item.DisplayName, id)
+		}
+		models = append(models, Model{ID: id, Name: label})
 	}
 	if len(models) == 0 {
 		return nil, errors.New("LLM provider returned no available models")
