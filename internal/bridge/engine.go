@@ -197,12 +197,15 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		result.Answer = answer
 		return result, err
 	case "llm":
-		return e.Fallback(ctx, text)
+		return e.fallback(reply.WithYandexHandoff(ctx), text)
 	default:
 		return Resolution{Route: "yandex"}, nil
 	}
 }
 func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) {
+	return e.fallback(ctx, text)
+}
+func (e *Engine) fallback(ctx context.Context, text string) (Resolution, error) {
 	if strings.Contains(strings.ToLower(text), "сайт") || webaddress.MusicRequest(text) {
 		text = webaddress.Normalize(text)
 	}
@@ -240,6 +243,9 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 		return r, context.Canceled
 	}
 	if err != nil {
+		if errors.Is(err, reply.ErrDelegateToYandex) {
+			return Resolution{Route: "yandex"}, nil
+		}
 		r.Answer = answer
 		return r, err
 	}

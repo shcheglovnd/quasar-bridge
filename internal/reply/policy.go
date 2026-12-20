@@ -3,10 +3,27 @@ package reply
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 )
 
+// ErrDelegateToYandex signals that the LLM chose to hand the current live
+// speaker request back to Yandex Alice instead of answering locally.
+var ErrDelegateToYandex = errors.New("delegate request to Yandex Alice")
+
 type policyKey struct{}
+type yandexHandoffKey struct{}
+
+// WithYandexHandoff allows the assistant tool loop to hand off the current
+// request to Yandex Alice when the user asks for native speaker capabilities.
+func WithYandexHandoff(ctx context.Context) context.Context {
+	return context.WithValue(ctx, yandexHandoffKey{}, true)
+}
+
+func YandexHandoffAllowed(ctx context.Context) bool {
+	allowed, _ := ctx.Value(yandexHandoffKey{}).(bool)
+	return allowed
+}
 
 type policy struct {
 	suppressed atomic.Bool
