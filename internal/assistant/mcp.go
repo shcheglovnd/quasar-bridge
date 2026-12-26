@@ -17,6 +17,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 type MCPStatus struct {
@@ -48,11 +49,23 @@ type mcpCachedCall struct {
 }
 type mcpRequestTools struct {
 	*Tools
-	connections []*mcpConnection
-	definitions []llm.Tool
-	tools       map[string]mcpTool
-	mu          sync.Mutex
-	calls       map[string]mcpCachedCall
+	connections     []*mcpConnection
+	voiceRestricted []string
+	definitions     []llm.Tool
+	tools           map[string]mcpTool
+	mu              sync.Mutex
+	calls           map[string]mcpCachedCall
+}
+
+type voiceCheckBypassKey struct{}
+
+func withVoiceCheckBypass(ctx context.Context) context.Context {
+	return context.WithValue(ctx, voiceCheckBypassKey{}, true)
+}
+
+func voiceCheckBypassed(ctx context.Context) bool {
+	b, _ := ctx.Value(voiceCheckBypassKey{}).(bool)
+	return b
 }
 
 var mcpAliasChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -73,8 +86,14 @@ func (t *Tools) ForRequest(ctx context.Context) (Toolset, func()) {
 	r := &mcpRequestTools{Tools: t, tools: map[string]mcpTool{}, calls: map[string]mcpCachedCall{}, definitions: t.Definitions()}
 	r.connections = make([]*mcpConnection, len(t.Config.MCPServers))
 	var wg sync.WaitGroup
+	bypass := voiceCheckBypassed(ctx)
 	for i, cfg := range t.Config.MCPServers {
 		if cfg.Disabled {
+			continue
+		}
+		if !bypass && !cfg.voiceAuthorized(ctx) {
+			r.voiceRestricted = append(r.voiceRestricted, cfg.Name)
+			slog.Info("mcp_server", "name", cfg.Name, "tools", 0, "ready", false, "reason", "voice_not_authorized")
 			continue
 		}
 		wg.Go(func() { r.connections[i] = discoverMCP(ctx, cfg) })
@@ -215,16 +234,20 @@ func (t *mcpRequestTools) AllowedAfterHistory(name string) bool {
 	return name != "check_quasar_bridge_update" && name != "install_quasar_bridge_update" && name != "read_webpage" && name != "play_sound" && name != "play_music" && !strings.HasPrefix(name, "mcp__")
 }
 func (t *mcpRequestTools) ToolStatus() string {
+	var parts []string
 	var failures []string
 	for _, c := range t.connections {
 		if c != nil && c.status.Error != "" {
 			failures = append(failures, c.config.Name)
 		}
 	}
-	if len(failures) == 0 {
-		return ""
+	if len(failures) > 0 {
+		parts = append(parts, "Недоступны MCP-серверы: "+strings.Join(failures, ", ")+". Не утверждай, что выполнил их инструменты.")
 	}
-	return "Недоступны MCP-серверы: " + strings.Join(failures, ", ") + ". Не утверждай, что выполнил их инструменты."
+	if len(t.voiceRestricted) > 0 {
+		parts = append(parts, "Доступ к MCP-серверам ("+strings.Join(t.voiceRestricted, ", ")+") разрешён только по подтверждённому голосу владельца; сейчас голос владельца не подтверждён. Если пользователь просит обратиться к этим данным или заметкам, вежливо скажи, что доступ ограничен и требуется подтверждённый голос владельца.")
+	}
+	return strings.Join(parts, "\n")
 }
 func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, error) {
 	if err := ctx.Err(); err != nil {
@@ -247,6 +270,9 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 	defer t.mu.Unlock()
 	if previous, ok := t.calls[key]; ok && !tool.function.readOnly {
 		return previous.result, previous.err
+	}
+	if len(tool.connection.config.AllowedVoiceIDs) > 0 {
+		reply.MarkVoiceRestrictedUsed(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, tool.connection.config.timeout())
 	defer cancel()
@@ -308,7 +334,7 @@ func CheckMCP(ctx context.Context, configs []MCPServerConfig) ([]MCPStatus, erro
 		return nil, err
 	}
 	t := &Tools{Config: Config{MCPServers: configs}}
-	tools, close := t.ForRequest(ctx)
+	tools, close := t.ForRequest(withVoiceCheckBypass(ctx))
 	defer close()
 	statuses := []MCPStatus{}
 	failed := false

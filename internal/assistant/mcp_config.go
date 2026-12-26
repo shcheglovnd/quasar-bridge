@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/textproto"
@@ -9,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
 // MCPServerConfig contains deployment settings, never credentials read from env.
@@ -26,6 +29,8 @@ type MCPServerConfig struct {
 	EnvFrom             map[string]string `json:"env_from,omitempty"`
 	AllowedTools        []string          `json:"allowed_tools,omitempty"`
 	DeniedTools         []string          `json:"denied_tools,omitempty"`
+	AllowedVoiceIDs     []string          `json:"allowed_voice_ids,omitempty"`
+	MinVoiceConfidence  string            `json:"min_voice_confidence,omitempty"`
 	AllowPrivateHistory bool              `json:"allow_private_history,omitzero"`
 	TimeoutMS           int               `json:"timeout_ms,omitzero"`
 	MaxResultChars      int               `json:"max_result_chars,omitzero"`
@@ -62,6 +67,41 @@ func (c MCPServerConfig) endpoint() string {
 	}
 	return c.URL
 }
+func (c MCPServerConfig) minConfidenceRank() int {
+	switch strings.ToLower(strings.TrimSpace(c.MinVoiceConfidence)) {
+	case "low":
+		return 1
+	default:
+		return 2 // "high" by default when AllowedVoiceIDs is configured
+	}
+}
+
+func (c MCPServerConfig) voiceAuthorized(ctx context.Context) bool {
+	if len(c.AllowedVoiceIDs) == 0 {
+		return true
+	}
+	vi := reply.VoiceIdentityFrom(ctx)
+	if !vi.Matched || vi.PersID == "" {
+		return false
+	}
+	rank := 0
+	switch strings.ToLower(strings.TrimSpace(vi.Confidence)) {
+	case "high":
+		rank = 2
+	case "low":
+		rank = 1
+	}
+	if rank < c.minConfidenceRank() {
+		return false
+	}
+	for _, allowed := range c.AllowedVoiceIDs {
+		if reply.NormalizePersID(allowed) == vi.PersID {
+			return true
+		}
+	}
+	return false
+}
+
 func validateMCP(servers []MCPServerConfig) error {
 	if len(servers) > 8 {
 		return errors.New("at most 8 MCP servers are supported")
@@ -132,6 +172,22 @@ func validateMCP(servers []MCPServerConfig) error {
 				}
 				seen[name] = true
 			}
+		}
+		if len(c.AllowedVoiceIDs) > 16 {
+			return fail("at most 16 allowed_voice_ids are supported")
+		}
+		seenVoices := map[string]bool{}
+		for _, id := range c.AllowedVoiceIDs {
+			norm := reply.NormalizePersID(id)
+			if norm == "" || len(norm) > 128 || strings.ContainsAny(norm, "\r\n\x00") || seenVoices[norm] {
+				return fail("invalid or repeated allowed_voice_ids entry")
+			}
+			seenVoices[norm] = true
+		}
+		switch strings.ToLower(strings.TrimSpace(c.MinVoiceConfidence)) {
+		case "", "low", "high":
+		default:
+			return fail("min_voice_confidence must be 'low' or 'high'")
 		}
 	}
 	return nil
