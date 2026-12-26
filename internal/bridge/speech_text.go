@@ -10,9 +10,33 @@ import (
 var speechSourceLabel = regexp.MustCompile(`(?i)^(?:(?:https?://|www\.)\S+|(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,63}(?::[0-9]+)?(?:[/#?]\S*)?)$`)
 var speechAudio = regexp.MustCompile(`(?i)<speaker\s+[^<>]*\baudio\s*=\s*(?:"[^"]+"|'[^']+')`)
 
+var (
+	mdBoldStar   = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
+	mdBoldUnder  = regexp.MustCompile(`__([^_\n]+?)__`)
+	mdItalicStar = regexp.MustCompile(`\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*`)
+	mdInlineCode = regexp.MustCompile("`([^`\n]+?)`")
+	mdHeading    = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]+`)
+)
+
+func stripSpeechMarkdown(text string) (string, bool) {
+	if !strings.ContainsAny(text, "*_`#") {
+		return text, false
+	}
+	out := mdHeading.ReplaceAllString(text, "")
+	out = mdBoldStar.ReplaceAllString(out, "$1")
+	out = mdBoldUnder.ReplaceAllString(out, "$1")
+	out = mdItalicStar.ReplaceAllString(out, "$1")
+	out = mdInlineCode.ReplaceAllString(out, "$1")
+	return out, out != text
+}
+
 // speechText leaves the displayed answer and dialogue history to the caller.
 func speechText(text string) string {
 	stripped, changed := speechLinks(text, 0)
+	if md, mdChanged := stripSpeechMarkdown(stripped); mdChanged {
+		stripped = md
+		changed = true
+	}
 	if !changed {
 		return text
 	}

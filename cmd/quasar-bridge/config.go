@@ -44,10 +44,12 @@ type config struct {
 	Mode               string               `json:"mode"`
 	LLMBaseURL         string               `json:"llm_base_url"`
 	LLMSystemPrompt    string               `json:"llm_system_prompt,omitempty"`
-	LLMModel           string               `json:"llm_model"`
-	LLMAPI             string               `json:"llm_api"`
-	LLMChatGPTAuthFile string               `json:"llm_chatgpt_auth_file"`
-	LLMReasoningEffort string               `json:"llm_reasoning_effort"`
+	LLMModel                string               `json:"llm_model"`
+	LLMSmartModel           string               `json:"llm_smart_model,omitempty"`
+	LLMAPI                  string               `json:"llm_api"`
+	LLMChatGPTAuthFile      string               `json:"llm_chatgpt_auth_file"`
+	LLMReasoningEffort      string               `json:"llm_reasoning_effort"`
+	LLMSmartReasoningEffort string               `json:"llm_smart_reasoning_effort,omitempty"`
 	LLMMaxOutputTokens int                  `json:"llm_max_output_tokens"`
 	LLMHostedTools     []string             `json:"llm_hosted_tools"`
 	LLMChatParameters  map[string]any       `json:"llm_chat_parameters"`
@@ -160,6 +162,16 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		}
 		if !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, cfg.LLMReasoningEffort) {
 			return cfg, errors.New("invalid llm_reasoning_effort")
+		}
+	}
+	cfg.LLMSmartModel = strings.TrimSpace(cfg.LLMSmartModel)
+	cfg.LLMSmartReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.LLMSmartReasoningEffort))
+	if cfg.LLMSmartReasoningEffort != "" {
+		if cfg.LLMAPI != "responses" && cfg.LLMAPI != "chatgpt" && cfg.LLMAPI != "gemini" {
+			return cfg, errors.New("llm_smart_reasoning_effort requires llm_api responses, chatgpt or gemini")
+		}
+		if !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, cfg.LLMSmartReasoningEffort) {
+			return cfg, errors.New("invalid llm_smart_reasoning_effort")
 		}
 	}
 	if len(cfg.LLMHostedTools) == 0 {

@@ -173,12 +173,129 @@ func (c *Client) gemini(ctx context.Context, messages []Message, structured bool
 		request["toolConfig"] = map[string]any{"includeServerSideToolInvocations": true}
 	}
 
+	if !structured {
+		if sink := StreamSinkFrom(ctx); sink != nil {
+			path := "/models/" + url.PathEscape(model) + ":streamGenerateContent?alt=sse"
+			return c.geminiStream(ctx, path, request, sink)
+		}
+	}
+
 	path := "/models/" + url.PathEscape(model) + ":generateContent"
 	data, err := c.post(ctx, path, request)
 	if err != nil {
 		return Message{}, err
 	}
 	return parseGeminiResponse(data)
+}
+
+func (c *Client) geminiStream(ctx context.Context, path string, request any, sink func(string)) (Message, error) {
+	var text strings.Builder
+	var rawParts []jsontext.Value
+	var toolCalls []ToolCall
+	var lastFinishReason string
+	callIndex := 0
+
+	err := c.postStream(ctx, path, request, func(chunk []byte) error {
+		var resp struct {
+			PromptFeedback struct {
+				BlockReason string `json:"blockReason"`
+			} `json:"promptFeedback"`
+			Candidates []struct {
+				FinishReason string `json:"finishReason"`
+				Content      struct {
+					Role  string           `json:"role"`
+					Parts []jsontext.Value `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+		}
+		if err := json.Unmarshal(chunk, &resp); err != nil {
+			return errors.New("invalid LLM response")
+		}
+		if resp.PromptFeedback.BlockReason != "" {
+			return errors.New("LLM refused the request")
+		}
+		if len(resp.Candidates) == 0 {
+			return nil
+		}
+		cand := resp.Candidates[0]
+		if cand.FinishReason != "" {
+			lastFinishReason = cand.FinishReason
+		}
+		for _, rawPart := range cand.Content.Parts {
+			cp := make(jsontext.Value, len(rawPart))
+			copy(cp, rawPart)
+			rawParts = append(rawParts, cp)
+
+			var part struct {
+				Text         string `json:"text"`
+				Thought      bool   `json:"thought"`
+				FunctionCall *struct {
+					ID   string         `json:"id"`
+					Name string         `json:"name"`
+					Args jsontext.Value `json:"args"`
+				} `json:"functionCall"`
+			}
+			if err := json.Unmarshal(rawPart, &part); err != nil {
+				return errors.New("invalid LLM response")
+			}
+			if part.Thought {
+				continue
+			}
+			if part.Text != "" {
+				text.WriteString(part.Text)
+				sink(part.Text)
+			}
+			if part.FunctionCall != nil {
+				if strings.TrimSpace(part.FunctionCall.Name) == "" {
+					return errors.New("invalid LLM function call")
+				}
+				args := "{}"
+				if len(part.FunctionCall.Args) > 0 && string(part.FunctionCall.Args) != "null" {
+					if !part.FunctionCall.Args.IsValid() {
+						return errors.New("invalid LLM function call")
+					}
+					args = string(part.FunctionCall.Args)
+				}
+				callIndex++
+				callID := cmp.Or(part.FunctionCall.ID, fmt.Sprintf("call_%d", callIndex))
+				toolCalls = append(toolCalls, ToolCall{
+					ID:       callID,
+					Type:     "function",
+					Function: FunctionCall{Name: part.FunctionCall.Name, Arguments: args},
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Message{}, err
+	}
+	switch lastFinishReason {
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST":
+		return Message{}, errors.New("LLM refused the request")
+	case "MAX_TOKENS":
+		return Message{}, errors.New("LLM answer exceeded token budget")
+	case "MALFORMED_FUNCTION_CALL":
+		return Message{}, errors.New("invalid LLM function call")
+	}
+	message := Message{
+		Role:      "assistant",
+		Content:   text.String(),
+		ToolCalls: toolCalls,
+	}
+	if len(rawParts) > 0 {
+		combined, err := json.Marshal(struct {
+			Role  string           `json:"role"`
+			Parts []jsontext.Value `json:"parts"`
+		}{Role: "model", Parts: rawParts})
+		if err == nil {
+			message.responseOutput = []jsontext.Value{jsontext.Value(combined)}
+		}
+	}
+	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
+		return Message{}, errors.New("LLM returned no answer")
+	}
+	return message, nil
 }
 
 func geminiThinkingConfig(effort string) (map[string]any, error) {

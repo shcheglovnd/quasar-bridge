@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
+	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
 	"github.com/skrashevich/quasar-bridge/internal/sound"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
@@ -75,12 +76,17 @@ type nativeRequest struct {
 	outputPending                   bool
 	cloudFrames                     []cloudFrame
 	cloudBytes                      int
+	cloudAnswer                     string
+	cloudDirectives                 []string
+	matchedUser                     matchedUserInfo
 	continuation                    []byte
 	ttsID                           string
 	progressTTS                     string
 	markedTTS                       bool // <speaker> can produce chained Opus streams.
 	audio                           oggSpeech
 	audioIsProgress                 bool
+	audioMore                       bool
+	audioSegDone                    chan struct{}
 	audioStarted                    bool
 	audioStream                     uint32
 	audioWaiting                    bool
@@ -190,8 +196,12 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		pctx = reply.WithPolicy(pctx)
 		playerState := nativePlaybackState(req)
 		pctx = sound.WithPlaybackState(pctx, playerState)
+		if speakerCtx := speakerContextSummary(req); speakerCtx != "" {
+			pctx = withSpeakerContext(pctx, speakerCtx)
+			slog.Info("native_speaker_context", "request", requestTag(id), "bytes", len(speakerCtx))
+		}
+		p := &nativeRequest{id: id, request: proto.Clone(req).(*request.TAliceRequestProto), text: req.GetRequest().GetEvent().GetText(), ctx: pctx, cancel: cancel, outputPending: true, matchedUser: decodeMatchedUser(req)}
 		slog.Info("native_player_state", "request", requestTag(id), "present", playerState.Present, "player_state", playerState.PlayerState, "offset_known", playerState.OffsetKnown, "offset_ms", playerState.OffsetMS, "has_stream", playerState.StreamID != "", "stream_tag", requestTag(playerState.StreamID))
-		p := &nativeRequest{id: id, request: proto.Clone(req).(*request.TAliceRequestProto), text: req.GetRequest().GetEvent().GetText(), ctx: pctx, cancel: cancel, outputPending: true}
 		p.ctx = sound.WithPlayer(p.ctx, func(ctx context.Context, request sound.Request) error {
 			return n.queueSound(ctx, p, request)
 		})
@@ -264,6 +274,42 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		// The original input stays local until routing has selected exactly one executor.
 		n.maybeResolve(p)
 		return nil
+	}
+	if mu := e.GetMatchedUser(); mu != nil {
+		info := decodeMatchedUser(mu)
+		ref := e.GetHeader().GetRefMessageId()
+		if ref == "" {
+			ref = info.RefMessageID
+		}
+		if ref == "" {
+			ref = e.GetHeader().GetSubRequestRef().GetMessageId()
+		}
+		n.mu.Lock()
+		p := n.requests[ref]
+		if p == nil && n.listenTurn != nil && !n.listenTurn.canceled {
+			p = n.listenTurn
+		}
+		reqID := ref
+		if p != nil {
+			reqID = p.id
+			if !info.Empty() {
+				p.matchedUser = mergeMatchedUser(p.matchedUser, info)
+			}
+		}
+		n.mu.Unlock()
+		slog.Info("native_matched_user",
+			"request", requestTag(reqID),
+			"status", info.Status,
+			"user_type", info.UserType,
+			"pers_id", info.PersID,
+			"confidence", info.Confidence,
+			"confidence_10", info.ConfidenceLevel10,
+			"traits", info.Traits,
+			"top_score_user", info.TopScoreUser,
+			"top_score", info.TopScore,
+			"payload_keys", info.PayloadKeys,
+			"unknown_bytes", info.UnknownBytes,
+		)
 	}
 	if c := e.GetContinueRequest(); c != nil {
 		n.mu.Lock()
@@ -394,7 +440,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					n.mu.Unlock()
 					return err
 				}
-				if p.audioIsProgress && sc.GetClose().GetReason() == 0 {
+				if (p.audioIsProgress || p.audioMore) && sc.GetClose().GetReason() == 0 {
 					if tail := p.audio.flushPending(0, 0); len(tail) > 0 {
 						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), tail...)); err != nil {
 							n.mu.Unlock()
@@ -404,7 +450,20 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					if !p.audioWaiting {
 						p.audioWaiting = true
 						n.waitAudio(p)
-						close(p.progressAudioDone)
+					}
+					if p.audioIsProgress && p.progressAudioDone != nil {
+						select {
+						case <-p.progressAudioDone:
+						default:
+							close(p.progressAudioDone)
+						}
+					}
+					if p.audioMore && p.audioSegDone != nil {
+						select {
+						case <-p.audioSegDone:
+						default:
+							close(p.audioSegDone)
+						}
 					}
 					n.mu.Unlock()
 					return nil
@@ -417,7 +476,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 				sc.StreamId = int64(p.audioStream)
 			}
 			sc.MessageId = p.id
-			finalSpeech := sc.GetClose() != nil && (!p.streaming || !p.audioIsProgress)
+			finalSpeech := sc.GetClose() != nil && (!p.streaming || (!p.audioIsProgress && !p.audioMore))
 			out, err := f.Marshal()
 			if err != nil {
 				n.abortListenLocked(p)
@@ -631,6 +690,18 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 	p.audioInput = nil
 	p.audioInputDone = true
 	text := p.text
+	matched := p.matchedUser
+	if vi := matched.VoiceIdentity(); vi.Matched {
+		p.ctx = reply.WithVoiceIdentity(p.ctx, vi)
+	}
+	if line := matched.PromptLine(); line != "" {
+		existing := speakerContextFrom(p.ctx)
+		if existing != "" {
+			p.ctx = withSpeakerContext(p.ctx, line+"\n"+existing)
+		} else {
+			p.ctx = withSpeakerContext(p.ctx, line)
+		}
+	}
 	n.mu.Unlock()
 	n.wg.Go(func() {
 		if os.Getenv("QUASAR_AUTO_WHISPER") == "1" && strings.TrimSpace(text) != "" && len(audioInput) > 0 {
@@ -656,29 +727,47 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 		result := Resolution{Route: "yandex"}
 		var err error
+		var streamer *streamTTS
 		if n.resolver != nil && strings.TrimSpace(text) != "" {
 			if routed, ok := n.resolver.(RoutedResolver); ok {
 				decision := routed.Decide(p.ctx, text)
 				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
-				stop := func() {}
+				var stopOnce sync.Once
+				rawStop := func() {}
 				if decision.Route != "yandex" && n.ProgressAfter > 0 {
 					p.listenOnStreamStart = true
-					stop = n.progress(p)
+					rawStop = n.progress(p)
 				}
-				result, err = routed.ResolveDecision(p.ctx, text, decision)
+				stop := func() { stopOnce.Do(rawStop) }
+				resolveCtx := p.ctx
+				if decision.Route == "llm" && decision.Source != "dialogue_reset" {
+					streamer = n.newStreamTTS(p, stop)
+					resolveCtx = llm.WithStreamSink(p.ctx, streamer.Push)
+				}
+				result, err = routed.ResolveDecision(resolveCtx, text, decision)
 				stop()
 			} else {
 				result, err = n.resolver.Resolve(p.ctx, text)
 			}
 		}
 		if p.ctx.Err() != nil {
+			if streamer != nil {
+				streamer.Abort()
+			}
 			return
 		}
 		if errors.Is(err, context.Canceled) {
+			if streamer != nil {
+				streamer.Abort()
+			}
 			n.discardStale(p)
 			return
 		}
 		if err != nil {
+			if streamer != nil {
+				streamer.Abort()
+				streamer = nil
+			}
 			n.discardSound(p)
 			if result.Route == "recovery" {
 				slog.Warn("native_recovery_failed", "request", requestTag(p.id), "error", err)
@@ -694,15 +783,23 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				slog.Warn("native_music_failed", "request", requestTag(p.id), "error", err)
 				result.Answer = "Не удалось включить музыку с этой страницы."
 			} else {
+				slog.Warn("native_llm_failed", "request", requestTag(p.id), "error", err)
 				result.Route = "llm"
 				result.Answer = "Сейчас не получилось получить ответ локальной модели."
 			}
+		}
+		if result.Route != "llm" && streamer != nil {
+			streamer.Abort()
+			streamer = nil
 		}
 		n.serverMu.Lock()
 		n.mu.Lock()
 		if p.canceled {
 			n.mu.Unlock()
 			n.serverMu.Unlock()
+			if streamer != nil {
+				streamer.Abort()
+			}
 			return
 		}
 		if n.OnRoute != nil {
@@ -753,6 +850,26 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			n.serverMu.Unlock()
 			slog.Info("native_route", "request", requestTag(p.id), "route", "yandex", "sent", err == nil)
 			return
+		}
+		if streamer != nil {
+			n.mu.Unlock()
+			n.serverMu.Unlock()
+			handled, streamErr := streamer.Finish(result)
+			if handled {
+				slog.Info("native_route", "request", requestTag(p.id), "route", result.Route)
+				if streamErr != nil {
+					p.cancel()
+					slog.Warn("native_reply_failed", "request", requestTag(p.id), "error", streamErr)
+				}
+				return
+			}
+			n.serverMu.Lock()
+			n.mu.Lock()
+			if p.canceled {
+				n.mu.Unlock()
+				n.serverMu.Unlock()
+				return
+			}
 		}
 		p.local = true
 		n.takeCloudLocked(p, true)

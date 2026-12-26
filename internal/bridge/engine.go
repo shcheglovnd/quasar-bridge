@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/skrashevich/quasar-bridge/internal/configvoice"
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/playback"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
+	"github.com/skrashevich/quasar-bridge/internal/sound"
 	"github.com/skrashevich/quasar-bridge/internal/webaddress"
 )
 
@@ -46,6 +48,10 @@ type Engine struct {
 	Music         MusicStarter
 	Dialogue      *dialogue.Store
 	TTSMarkup     bool
+	// SmartModel optionally overrides the default LLM model/effort when the user
+	// explicitly asks for a smarter model or deeper thinking.
+	SmartModel           string
+	SmartReasoningEffort string
 	// StripPrefixes are model addresses removed only from outbound requests.
 	// An empty list disables stripping.
 	StripPrefixes []string
@@ -74,6 +80,35 @@ func (e *Engine) Prepare(ctx context.Context) context.Context {
 func (e *Engine) Resolve(ctx context.Context, text string) (Resolution, error) {
 	return e.ResolveDecision(ctx, text, e.Decide(ctx, text))
 }
+const voiceEnrollmentHold = 3 * time.Minute
+
+func isVoiceEnrollmentTrigger(text string) bool {
+	norm := dialogue.Normalize(text)
+	norm = strings.TrimSpace(strings.TrimPrefix(norm, "алиса"))
+	norm = strings.TrimLeft(norm, " ,.!?:;")
+	if strings.HasPrefix(norm, "меня зовут ") && len(strings.TrimSpace(strings.TrimPrefix(norm, "меня зовут "))) > 0 {
+		return true
+	}
+	switch norm {
+	case "запомни мой голос", "познакомься со мной", "давай познакомимся", "познакомимся":
+		return true
+	}
+	return false
+}
+
+func isBareNavigationCommand(text string) bool {
+	norm := dialogue.Normalize(text)
+	norm = strings.TrimSpace(strings.TrimPrefix(norm, "алиса"))
+	norm = strings.TrimLeft(norm, " ,.!?:;")
+	norm = strings.TrimSpace(strings.TrimSuffix(norm, "пожалуйста"))
+	norm = strings.TrimRight(norm, " ,.!?:;")
+	switch norm {
+	case "следующий", "следующая", "следующую", "дальше", "назад":
+		return true
+	}
+	return false
+}
+
 func (e *Engine) ResolveDecision(ctx context.Context, text string, decision RouteDecision) (Resolution, error) {
 	route := decision.Route
 	if decision.prepared {
@@ -99,7 +134,15 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		}
 		return Resolution{Route: "llm", Answer: "Начинаем новый разговор."}, nil
 	}
-	if (route != "llm" && route != "home") || (snapshot.Route != "" && snapshot.Route != route) {
+	if route == "yandex" {
+		if decision.Source == "voice_enrollment" && isVoiceEnrollmentTrigger(text) {
+			if !e.dialogue().HoldYandex(ctx, ticket, voiceEnrollmentHold) {
+				return Resolution{Route: route}, context.Canceled
+			}
+		} else if !e.dialogue().MarkRoute(ctx, ticket, "yandex") {
+			return Resolution{Route: route}, context.Canceled
+		}
+	} else if (route != "llm" && route != "home") || (snapshot.Route != "" && snapshot.Route != route && !(route == "llm" && snapshot.Route == "yandex")) {
 		if !e.dialogue().Clear(ctx, ticket) {
 			return Resolution{Route: route}, context.Canceled
 		}
@@ -221,15 +264,32 @@ func (e *Engine) fallback(ctx context.Context, text string) (Resolution, error) 
 	if !e.dialogue().Current(ctx, ticket) {
 		return r, context.Canceled
 	}
+	promptText := text
+	if e.SmartModel != "" {
+		if cleaned, ok := matchSmartModel(text); ok {
+			ctx = llm.WithModelOverride(ctx, e.SmartModel, e.SmartReasoningEffort)
+			slog.Info("llm_smart_model", "model", e.SmartModel, "reasoning_effort", e.SmartReasoningEffort)
+			if cleaned != "" {
+				promptText = cleaned
+			} else if len(snapshot.Messages) > 0 {
+				promptText = "Перепроверь и ответь точнее на мой предыдущий вопрос."
+			}
+		}
+	}
 	system := e.SystemPrompt
 	if strings.TrimSpace(system) == "" {
 		system = defaultSystemPrompt
 	}
-	messages := []llm.Message{{Role: "system", Content: system + e.ttsInstructions()}}
+	systemContent := system + e.ttsInstructions()
+	if speakerCtx := speakerContextFrom(ctx); speakerCtx != "" {
+		systemContent += "\n\nТекущее состояние колонки (актуально на момент этого запроса; используй как справочный контекст):\n" + speakerCtx
+	}
+	messages := []llm.Message{{Role: "system", Content: systemContent}}
 	messages = append(messages, snapshot.Messages...)
-	messages = append(messages, llm.Message{Role: "user", Content: text})
+	messages = append(messages, llm.Message{Role: "user", Content: promptText})
 	messages = e.modelMessages(messages)
 	private := snapshot.PrivateHistory
+	ctx, voiceRestrictedUsed := reply.WithVoiceRestrictedTracker(ctx)
 	var answer string
 	var err error
 	if contextual, ok := answerer.(interface {
@@ -244,13 +304,18 @@ func (e *Engine) fallback(ctx context.Context, text string) (Resolution, error) 
 	}
 	if err != nil {
 		if errors.Is(err, reply.ErrDelegateToYandex) {
+			e.dialogue().MarkRoute(ctx, ticket, "yandex")
 			return Resolution{Route: "yandex"}, nil
 		}
 		r.Answer = answer
 		return r, err
 	}
 	r.setModelAnswer(answer, e.TTSMarkup)
-	if !e.dialogue().Commit(ctx, ticket, text, r.Answer, private) {
+	ownerVoiceID := ""
+	if voiceRestrictedUsed.Load() {
+		ownerVoiceID = reply.VoiceIdentityFrom(ctx).PersID
+	}
+	if !e.dialogue().CommitOwned(ctx, ticket, text, r.Answer, private, ownerVoiceID) {
 		return Resolution{Route: r.Route}, context.Canceled
 	}
 	return r, nil
@@ -331,6 +396,19 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	if dialogue.IsReset(text) {
 		return RouteDecision{Route: "llm", Source: "dialogue_reset"}
 	}
+	if isVoiceEnrollmentTrigger(text) || e.dialogue().YandexHeld(ctx) {
+		return RouteDecision{Route: "yandex", Source: "voice_enrollment"}
+	}
+	if e.SmartModel != "" {
+		if _, ok := matchSmartModel(text); ok {
+			return RouteDecision{Route: "llm", Source: "smart_model"}
+		}
+	}
+	if len(snapshot.Messages) > 0 && snapshot.Route == "llm" && isBareNavigationCommand(text) {
+		if pb := sound.CurrentPlayback(ctx); pb.Present && pb.PlayerState != "Playing" {
+			return RouteDecision{Route: "llm", Source: "dialogue"}
+		}
+	}
 	if controller, ok := e.AirPlay.(AirPlayMediaController); ok && airPlayMediaCommand(text) != "" && controller.Active(ctx) {
 		return RouteDecision{Route: "airplay", Source: "airplay_media"}
 	}
@@ -344,7 +422,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		}
 		return d
 	}
-	if len(snapshot.Messages) > 0 && (awaitingHomeReply || dialogue.IsFollowup(text)) {
+	if len(snapshot.Messages) > 0 && (snapshot.Route == "llm" || snapshot.Route == "home") && (awaitingHomeReply || dialogue.IsFollowup(text)) {
 		return RouteDecision{Route: snapshot.Route, Source: "dialogue"}
 	}
 	if !p.classifierEnabled {

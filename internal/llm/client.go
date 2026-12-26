@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
@@ -123,7 +124,56 @@ func (c *Client) AllowsToolPrefetch() bool {
 	return err != nil || !strings.EqualFold(endpoint.Hostname(), "generativelanguage.googleapis.com")
 }
 
+// ModelOverride selects a different model and/or reasoning effort for a single
+// request without mutating the shared Client.
+type ModelOverride struct {
+	Model              string
+	ReasoningEffort    string
+	HasReasoningEffort bool
+}
+
+type modelOverrideKey struct{}
+type streamSinkKey struct{}
+
+// WithStreamSink attaches an incremental text delta callback for streaming LLM
+// calls (such as Gemini :streamGenerateContent?alt=sse). Non-streaming APIs and
+// structured JSON calls ignore it safely.
+func WithStreamSink(ctx context.Context, sink func(delta string)) context.Context {
+	if sink == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamSinkKey{}, sink)
+}
+
+func StreamSinkFrom(ctx context.Context) func(delta string) {
+	sink, _ := ctx.Value(streamSinkKey{}).(func(delta string))
+	return sink
+}
+
+// WithModelOverride overrides the LLM model (and optionally reasoning effort)
+// for calls made with the returned context.
+func WithModelOverride(ctx context.Context, model, reasoningEffort string) context.Context {
+	return context.WithValue(ctx, modelOverrideKey{}, ModelOverride{
+		Model:              strings.TrimSpace(model),
+		ReasoningEffort:    strings.TrimSpace(reasoningEffort),
+		HasReasoningEffort: true,
+	})
+}
+
+func ModelOverrideFrom(ctx context.Context) (ModelOverride, bool) {
+	ov, ok := ctx.Value(modelOverrideKey{}).(ModelOverride)
+	return ov, ok && ov.Model != ""
+}
+
 func (c *Client) chat(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
+	if ov, ok := ModelOverrideFrom(ctx); ok {
+		copied := *c
+		copied.Model = ov.Model
+		if ov.HasReasoningEffort {
+			copied.ReasoningEffort = ov.ReasoningEffort
+		}
+		c = &copied
+	}
 	if err := ValidateChatParameters(c.ChatParameters); err != nil {
 		return Message{}, err
 	}
@@ -208,6 +258,86 @@ func (c *Client) chatCompletions(ctx context.Context, messages []Message, struct
 	m := result.Choices[0].Message
 	m.Role = "assistant"
 	return m, nil
+}
+
+func (c *Client) postStream(ctx context.Context, path string, request any, onData func([]byte) error) error {
+	baseURL := c.BaseURL
+	apiKey := c.APIKey
+	if c.API == "gemini" && strings.TrimSpace(baseURL) == "" {
+		baseURL = DefaultGeminiBaseURL
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return errors.New("cannot encode LLM request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("invalid LLM endpoint")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if apiKey != "" {
+		if c.API == "gemini" {
+			req.Header.Set("x-goog-api-key", apiKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return errors.New("LLM transport failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if len(raw) > 0 {
+			return fmt.Errorf("LLM status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		return fmt.Errorf("LLM status %d", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 4<<20)
+	var dataBuf bytes.Buffer
+	flush := func() error {
+		if dataBuf.Len() == 0 {
+			return nil
+		}
+		payload := bytes.TrimSpace(dataBuf.Bytes())
+		dataBuf.Reset()
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			return nil
+		}
+		return onData(payload)
+	}
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.Write(bytes.TrimSpace(after))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("LLM stream: %w", ctx.Err())
+		}
+		return errors.New("LLM stream interrupted")
+	}
+	return flush()
 }
 
 func (c *Client) post(ctx context.Context, path string, request any) ([]byte, error) {
