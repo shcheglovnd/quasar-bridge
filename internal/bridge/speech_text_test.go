@@ -37,6 +37,7 @@ func TestSpeechText(t *testing.T) {
 		{"whitespace unchanged", " \n ", " \n "},
 		{"sound markup unchanged", `<speaker audio="alice-sounds-game-win-1.opus">`, `<speaker audio="alice-sounds-game-win-1.opus">`},
 		{"markdown stripped for speech", "### Рецепт\nВозьми **900 граммов** *творога* и `tasks.md`.", "Рецепт Возьми 900 граммов творога и tasks.md."},
+		{"stray cyrillic stress caps normalized", "СтоИт древний зАмок, открытА дверь в США.", "Стоит древний замок, открыта дверь в США."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := speechText(tc.input); got != tc.want {

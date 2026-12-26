@@ -30,11 +30,51 @@ func stripSpeechMarkdown(text string) (string, bool) {
 	return out, out != text
 }
 
+func isCyrillicUpperVowel(r rune) bool {
+	switch r {
+	case 'А', 'Е', 'Ё', 'И', 'О', 'У', 'Ы', 'Э', 'Ю', 'Я':
+		return true
+	}
+	return false
+}
+
+func isCyrillicLower(r rune) bool {
+	return (r >= 'а' && r <= 'я') || r == 'ё'
+}
+
+// normalizeStrayStressCaps lowercases single mid-word uppercase Cyrillic vowels
+// (e.g. "СтоИт", "зАмок", "открытА") without touching ALL-CAPS acronyms ("США").
+func normalizeStrayStressCaps(text string) (string, bool) {
+	runes := []rune(text)
+	changed := false
+	for i, r := range runes {
+		if !isCyrillicUpperVowel(r) {
+			continue
+		}
+		prevLower := i > 0 && isCyrillicLower(runes[i-1])
+		nextLower := i+1 < len(runes) && isCyrillicLower(runes[i+1])
+		// Match "зАмок" (prevLower && nextLower) or "открытА" (prevLower && word-end)
+		wordEnd := i+1 == len(runes) || !unicode.IsLetter(runes[i+1])
+		if (prevLower && nextLower) || (prevLower && wordEnd) {
+			runes[i] = unicode.ToLower(r)
+			changed = true
+		}
+	}
+	if !changed {
+		return text, false
+	}
+	return string(runes), true
+}
+
 // speechText leaves the displayed answer and dialogue history to the caller.
 func speechText(text string) string {
 	stripped, changed := speechLinks(text, 0)
 	if md, mdChanged := stripSpeechMarkdown(stripped); mdChanged {
 		stripped = md
+		changed = true
+	}
+	if norm, normChanged := normalizeStrayStressCaps(stripped); normChanged {
+		stripped = norm
 		changed = true
 	}
 	if !changed {
