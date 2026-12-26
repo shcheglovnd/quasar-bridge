@@ -75,8 +75,8 @@ func findSentenceBoundary(text string) int {
 		rLen := utf8.RuneLen(r)
 		nextByte := byteIdx + rLen
 		if i+1 >= minStreamSentenceRunes {
-			if r == '\n' {
-				return nextByte
+			if r == '\n' && i+1 < len(runes) && runes[i+1] == '\n' {
+				return nextByte + 1
 			}
 			if r == '.' || r == '!' || r == '?' || r == '…' {
 				if i+1 < len(runes) && unicode.IsSpace(runes[i+1]) {

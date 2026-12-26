@@ -53,9 +53,11 @@ type config struct {
 	LLMMaxOutputTokens int                  `json:"llm_max_output_tokens"`
 	LLMHostedTools     []string             `json:"llm_hosted_tools"`
 	LLMChatParameters  map[string]any       `json:"llm_chat_parameters"`
-	LLMStripPrefixes   []string             `json:"llm_strip_prefixes"`
-	LLMTTSMarkup       bool                 `json:"llm_tts_markup"`
-	HomeWarmArea       string               `json:"home_warm_area"`
+	LLMStripPrefixes        []string                 `json:"llm_strip_prefixes"`
+	LLMTTSMarkup            bool                     `json:"llm_tts_markup"`
+	LLMAudioInput           bool                     `json:"llm_audio_input,omitempty"`
+	ExternalTTS             bridge.ExternalTTSConfig `json:"external_tts,omitempty"`
+	HomeWarmArea            string                   `json:"home_warm_area"`
 	ListenAfterReply   bool                 `json:"listen_after_reply"`
 	Routing            bridge.RoutingConfig `json:"routing"`
 }
@@ -221,6 +223,9 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		if endpoint := os.Getenv("QUASAR_HOME_MCP_URL"); endpoint != "" && !validEndpoint(endpoint, "http", "https") {
 			return cfg, errors.New("invalid QUASAR_HOME_MCP_URL")
 		}
+	}
+	if err := cfg.ExternalTTS.Validate(); err != nil {
+		return cfg, err
 	}
 	if cfg.LocalProgress.AfterMS < 100 || cfg.LocalProgress.AfterMS > 10000 || cfg.LocalProgress.IntervalMS < 1000 || cfg.LocalProgress.IntervalMS > 10000 {
 		return cfg, errors.New("invalid local_progress timing")

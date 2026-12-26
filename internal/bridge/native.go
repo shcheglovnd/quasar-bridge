@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -116,6 +117,8 @@ type Native struct {
 	OnRoute          func(id, route string)
 	GateText         bool
 	ShouldListen     bool
+	AudioInput       bool
+	ExternalTTS      *ExternalTTS
 	DecisionDelay    time.Duration
 	ProgressAfter    time.Duration
 	ProgressInterval time.Duration
@@ -707,7 +710,6 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		if os.Getenv("QUASAR_AUTO_WHISPER") == "1" && strings.TrimSpace(text) != "" && len(audioInput) > 0 {
 			inputBytes := len(audioInput)
 			pcm, err := decodeWhisperOpus(audioInput)
-			audioInput = nil
 			if err == nil {
 				m := acousticWhisper(pcm)
 				n.mu.Lock()
@@ -742,11 +744,17 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				resolveCtx := p.ctx
 				if decision.Route == "llm" && decision.Source != "dialogue_reset" {
 					streamer = n.newStreamTTS(p, stop)
-					resolveCtx = llm.WithStreamSink(p.ctx, streamer.Push)
+					resolveCtx = llm.WithStreamSink(resolveCtx, streamer.Push)
+					if n.AudioInput && len(audioInput) > 0 && bytes.HasPrefix(audioInput, []byte("OggS")) {
+						resolveCtx = llm.WithAudioInput(resolveCtx, "audio/ogg", audioInput)
+						slog.Info("native_audio_input", "request", requestTag(p.id), "bytes", len(audioInput))
+					}
 				}
+				audioInput = nil
 				result, err = routed.ResolveDecision(resolveCtx, text, decision)
 				stop()
 			} else {
+				audioInput = nil
 				result, err = n.resolver.Resolve(p.ctx, text)
 			}
 		}
@@ -951,7 +959,19 @@ func (n *Native) synthesize(p *nativeRequest, text string) error {
 		p.markedTTS = true
 		n.mu.Unlock()
 	}
-	t := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: p.ttsID}, Event: &client.TClientMessage_TEvent_TtsGenerate{TtsGenerate: &tts.TTtsGenerate{Text: new(text), Lang: new("ru-RU"), Format: new("audio/opus")}}}}}
+	n.mu.Lock()
+	ttsID := p.ttsID
+	isProgress := ttsID == p.progressTTS
+	n.mu.Unlock()
+	if n.ExternalTTS != nil && !isProgress && !p.inputWhisper && !strings.Contains(text, "<speaker") && !strings.Contains(text, "<[") {
+		n.wg.Go(func() { n.synthesizeExternal(p, ttsID, text) })
+		return nil
+	}
+	return n.synthesizeYandex(p, ttsID, text)
+}
+
+func (n *Native) synthesizeYandex(p *nativeRequest, ttsID, text string) error {
+	t := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: ttsID}, Event: &client.TClientMessage_TEvent_TtsGenerate{TtsGenerate: &tts.TTtsGenerate{Text: new(text), Lang: new("ru-RU"), Format: new("audio/opus")}}}}}
 	b, err := (wire.Frame{Client: t, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
 		return err

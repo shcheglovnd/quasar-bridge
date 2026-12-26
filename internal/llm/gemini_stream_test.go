@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -79,5 +80,52 @@ func TestGeminiStreamToolCallNoTextEmitted(t *testing.T) {
 	}
 	if len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != "delegate_to_yandex" {
 		t.Fatalf("unexpected tool calls: %+v", msg.ToolCalls)
+	}
+}
+
+func TestGeminiAudioInputAttachedOnlyOnUserTurn(t *testing.T) {
+	var seenInlineCount int
+	var seenMime string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.UnmarshalRead(r.Body, &body); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		for _, c := range body["contents"].([]any) {
+			for _, p := range c.(map[string]any)["parts"].([]any) {
+				if id, ok := p.(map[string]any)["inlineData"].(map[string]any); ok {
+					seenInlineCount++
+					seenMime, _ = id["mimeType"].(string)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Понял по аудио."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Model: "gemini-3.5-flash", API: "gemini", APIKey: "fixture-key"}
+	ctx := WithAudioInput(t.Context(), "audio/ogg", []byte("OggS-fake-audio"))
+
+	// Turn 1 (last message is user) -> audio attached.
+	if _, err := c.Chat(ctx, []Message{{Role: "user", Content: "белки"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if seenInlineCount != 1 || seenMime != "audio/ogg" {
+		t.Fatalf("user turn inlineData count=%d mime=%q, want 1 audio/ogg", seenInlineCount, seenMime)
+	}
+
+	// Tool follow-up round (last message is tool) -> audio NOT re-attached.
+	seenInlineCount = 0
+	if _, err := c.Chat(ctx, []Message{
+		{Role: "user", Content: "задачи"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: FunctionCall{Name: "list_tasks", Arguments: "{}"}}}},
+		{Role: "tool", ToolCallID: "c1", Content: `{"tasks":[]}`},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if seenInlineCount != 0 {
+		t.Fatalf("tool follow-up should not re-attach audio, got %d", seenInlineCount)
 	}
 }

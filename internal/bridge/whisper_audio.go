@@ -14,7 +14,7 @@ import (
 // Experimental acoustic heuristic calibrated on this speaker. No audio is
 // written to disk or sent to an additional service. Unknown input stays normal.
 func (n *Native) collectWhisperAudio(data []byte) {
-	if os.Getenv("QUASAR_AUTO_WHISPER") != "1" || len(data) < 4 {
+	if (!n.AudioInput && os.Getenv("QUASAR_AUTO_WHISPER") != "1") || len(data) < 4 {
 		return
 	}
 	stream := int64(binary.BigEndian.Uint32(data[:4]))

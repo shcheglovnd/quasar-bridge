@@ -3,6 +3,7 @@ package llm
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -45,14 +46,35 @@ func (c *Client) gemini(ctx context.Context, messages []Message, structured bool
 		contents = append(contents, map[string]any{"role": "user", "parts": parts})
 	}
 
-	for _, message := range messages {
+	audioIn, hasAudioIn := AudioInputFrom(ctx)
+	attachAudioIdx := -1
+	if !structured && hasAudioIn && len(messages) > 0 && messages[len(messages)-1].Role == "user" {
+		attachAudioIdx = len(messages) - 1
+	}
+
+	for msgIdx, message := range messages {
 		switch message.Role {
 		case "system":
 			if message.Content != "" {
 				systemParts = append(systemParts, map[string]any{"text": message.Content})
 			}
 		case "user":
-			appendUserParts([]map[string]any{{"text": message.Content}})
+			if msgIdx == attachAudioIdx {
+				parts := []map[string]any{
+					{"inlineData": map[string]any{
+						"mimeType": audioIn.MIMEType,
+						"data":     base64.StdEncoding.EncodeToString(audioIn.Data),
+					}},
+				}
+				if message.Content != "" {
+					parts = append(parts, map[string]any{
+						"text": "Голосовое сообщение пользователя (ориентировочный транскрипт ASR, может ошибаться в ударениях или английских словах — ориентируйся прежде всего на аудио): " + message.Content,
+					})
+				}
+				appendUserParts(parts)
+			} else {
+				appendUserParts([]map[string]any{{"text": message.Content}})
+			}
 		case "assistant":
 			for _, call := range message.ToolCalls {
 				if call.ID != "" && call.Function.Name != "" {

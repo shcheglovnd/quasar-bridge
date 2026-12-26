@@ -134,6 +134,27 @@ type ModelOverride struct {
 
 type modelOverrideKey struct{}
 type streamSinkKey struct{}
+type audioInputKey struct{}
+
+// AudioInput holds optional compressed spoken audio from the current user
+// utterance (kept in RAM only for one request, never persisted to disk).
+type AudioInput struct {
+	MIMEType string
+	Data     []byte
+}
+
+// WithAudioInput attaches raw user audio for multimodal LLM providers (Gemini).
+func WithAudioInput(ctx context.Context, mimeType string, data []byte) context.Context {
+	if strings.TrimSpace(mimeType) == "" || len(data) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, audioInputKey{}, AudioInput{MIMEType: strings.TrimSpace(mimeType), Data: data})
+}
+
+func AudioInputFrom(ctx context.Context) (AudioInput, bool) {
+	a, ok := ctx.Value(audioInputKey{}).(AudioInput)
+	return a, ok && len(a.Data) > 0 && a.MIMEType != ""
+}
 
 // WithStreamSink attaches an incremental text delta callback for streaming LLM
 // calls (such as Gemini :streamGenerateContent?alt=sse). Non-streaming APIs and
