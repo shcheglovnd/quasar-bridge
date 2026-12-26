@@ -105,6 +105,21 @@ func (c *conversation) client(data []byte) {
 		}
 		c.mu.Unlock()
 		c.emit(id, journal.Event{Event: "request", Kind: f.Kind(), Text: req.GetRequest().GetEvent().GetText()})
+	} else if mu := e.GetMatchedUser(); mu != nil {
+		info := decodeMatchedUser(mu)
+		if summary := info.Summary(); summary != "" {
+			ref := e.GetHeader().GetRefMessageId()
+			if ref == "" {
+				ref = info.RefMessageID
+			}
+			if ref == "" {
+				ref = e.GetHeader().GetSubRequestRef().GetMessageId()
+			}
+			if ref == "" {
+				ref = e.GetHeader().GetMessageId()
+			}
+			c.emit(ref, journal.Event{Event: "matched_user", Kind: f.Kind(), Text: summary})
+		}
 	} else if cancel := e.GetCancelRequest(); cancel != nil {
 		c.emit(cancel.GetRequestMessageId(), journal.Event{Event: "cancel", Kind: f.Kind()})
 	}

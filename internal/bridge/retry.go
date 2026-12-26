@@ -34,6 +34,16 @@ func (e *Engine) RecordDelivered(ctx context.Context, question, answer string, f
 	e.dialogue().CaptureReplay(ctx, ticket, question, answer, final, action, view.PrivateHistory, isRetryCommand(question))
 }
 
+// RecordCloudTurn appends a completed Yandex Alice cloud turn to dialogue
+// memory so subsequent LLM turns stay aware of recent Alice answers and actions.
+func (e *Engine) RecordCloudTurn(ctx context.Context, question, answer string) {
+	if dialogue.IsReset(question) || isRetryCommand(question) {
+		return
+	}
+	ctx, _, ticket := e.dialogue().Start(ctx)
+	e.dialogue().CommitCloud(ctx, ticket, question, answer)
+}
+
 // EmptyInput is called only for a successful final ASR result with no words.
 func (e *Engine) EmptyInput(ctx context.Context) {
 	_, _, ticket := e.dialogue().Start(ctx)
