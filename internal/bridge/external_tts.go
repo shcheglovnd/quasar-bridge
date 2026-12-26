@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,15 @@ func NewExternalTTS(cfg ExternalTTSConfig) *ExternalTTS {
 	}
 	ext.streamSeq.Store(50000)
 	return ext
+}
+
+var speakerLangOnlyTag = regexp.MustCompile(`(?i)<speaker\s+lang\s*=\s*(?:"[^"]+"|'[^']+')\s*/?>`)
+
+func stripSpeakerLangTag(text string) string {
+	if !strings.Contains(text, "<speaker") {
+		return text
+	}
+	return strings.TrimSpace(speakerLangOnlyTag.ReplaceAllString(text, ""))
 }
 
 func (e *ExternalTTS) nextStreamID() uint32 {

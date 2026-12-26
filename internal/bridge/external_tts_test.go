@@ -85,7 +85,13 @@ func TestExternalTTSStreamsOpusAndSkipsYandexTtsGenerate(t *testing.T) {
 			if len(raw) >= 4 && string(raw[:4]) != "AAPI" {
 				if bytes.Contains(raw[4:], []byte("OggS")) {
 					sawAudio = true
-				}
+	if a := stripSpeakerLangTag(`<speaker lang="en-US">Hello world!`); a != "Hello world!" {
+		t.Fatalf("stripSpeakerLangTag = %q", a)
+	}
+	if a := stripSpeakerLangTag(`<speaker voice="zahar">Привет`); a != `<speaker voice="zahar">Привет` {
+		t.Fatalf("stripSpeakerLangTag touched voice tag: %q", a)
+	}
+}
 				continue
 			}
 			f := wire.Decode(raw, wire.ServerToClient)
@@ -212,5 +218,11 @@ func TestNativeAudioInputPassedToLLM(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for audio input in LLM context")
+	}
+	if a := stripSpeakerLangTag(`<speaker lang="en-US">Hello world!`); a != "Hello world!" {
+		t.Fatalf("stripSpeakerLangTag = %q", a)
+	}
+	if a := stripSpeakerLangTag(`<speaker voice="zahar">Привет`); a != `<speaker voice="zahar">Привет` {
+		t.Fatalf("stripSpeakerLangTag touched voice tag: %q", a)
 	}
 }

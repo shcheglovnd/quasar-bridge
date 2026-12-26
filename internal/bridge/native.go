@@ -954,18 +954,21 @@ func (n *Native) synthesize(p *nativeRequest, text string) error {
 		text = `<speaker is_whisper="true">` + text
 		slog.Info("tts_whisper_enabled", "request", requestTag(p.id))
 	}
-	if strings.Contains(text, "<speaker") {
-		n.mu.Lock()
-		p.markedTTS = true
-		n.mu.Unlock()
-	}
 	n.mu.Lock()
 	ttsID := p.ttsID
 	isProgress := ttsID == p.progressTTS
 	n.mu.Unlock()
-	if n.ExternalTTS != nil && !isProgress && !p.inputWhisper && !strings.Contains(text, "<speaker") && !strings.Contains(text, "<[") {
-		n.wg.Go(func() { n.synthesizeExternal(p, ttsID, text) })
-		return nil
+	if n.ExternalTTS != nil && !isProgress && !p.inputWhisper {
+		extText := stripSpeakerLangTag(text)
+		if !strings.Contains(extText, "<speaker") && !strings.Contains(extText, "<[") {
+			n.wg.Go(func() { n.synthesizeExternal(p, ttsID, extText) })
+			return nil
+		}
+	}
+	if strings.Contains(text, "<speaker") {
+		n.mu.Lock()
+		p.markedTTS = true
+		n.mu.Unlock()
 	}
 	return n.synthesizeYandex(p, ttsID, text)
 }
