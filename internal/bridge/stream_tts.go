@@ -11,7 +11,10 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/reply"
 )
 
-const minStreamSentenceRunes = 24
+const (
+	minStreamSentenceRunes    = 24
+	minExternalTTSSentenceRunes = 220
+)
 
 var ruAbbrevEndings = []string{
 	"т.е.", "т.д.", "т.п.", "и т.д.", "и т.п.", "т.к.",
@@ -21,6 +24,7 @@ var ruAbbrevEndings = []string{
 }
 
 type sentenceSplitter struct {
+	minRunes  int
 	buf       strings.Builder
 	held      bool
 	emitted   string
@@ -39,9 +43,13 @@ func (s *sentenceSplitter) Push(delta string) []string {
 		s.held = true
 		return nil
 	}
+	minRunes := s.minRunes
+	if minRunes <= 0 {
+		minRunes = minStreamSentenceRunes
+	}
 	var out []string
 	for {
-		cut := findSentenceBoundary(cur)
+		cut := findSentenceBoundary(cur, minRunes)
 		if cut <= 0 {
 			break
 		}
@@ -65,16 +73,16 @@ func (s *sentenceSplitter) Remaining() string {
 	return strings.TrimSpace(s.buf.String())
 }
 
-func findSentenceBoundary(text string) int {
+func findSentenceBoundary(text string, minRunes int) int {
 	runes := []rune(text)
-	if len(runes) < minStreamSentenceRunes {
+	if len(runes) < minRunes {
 		return -1
 	}
 	byteIdx := 0
 	for i, r := range runes {
 		rLen := utf8.RuneLen(r)
 		nextByte := byteIdx + rLen
-		if i+1 >= minStreamSentenceRunes {
+		if i+1 >= minRunes {
 			if r == '\n' && i+1 < len(runes) && runes[i+1] == '\n' {
 				return nextByte + 1
 			}
@@ -146,10 +154,15 @@ func (n *Native) newStreamTTS(p *nativeRequest, stopProgress func()) *streamTTS 
 	if stopProgress == nil {
 		stopProgress = func() {}
 	}
+	minRunes := minStreamSentenceRunes
+	if n.ExternalTTS != nil {
+		minRunes = minExternalTTSSentenceRunes
+	}
 	st := &streamTTS{
 		native:       n,
 		p:            p,
 		stopProgress: stopProgress,
+		splitter:     sentenceSplitter{minRunes: minRunes},
 		startedAt:    time.Now(),
 		chunks:       make(chan string, 32),
 		done:         make(chan struct{}),
