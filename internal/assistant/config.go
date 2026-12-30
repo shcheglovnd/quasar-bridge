@@ -47,7 +47,7 @@ func (c Config) Validate() error {
 			return errors.New("MCP servers require assistant_tools.enabled")
 		}
 	}
-	if c.MaxRounds < 1 || c.MaxRounds > 5 || c.MaxCalls < 1 || c.MaxCalls > 10 || c.WebTimeoutMS < 100 || c.WebTimeoutMS > 20000 || c.WebMaxBytes < 1024 || c.WebMaxBytes > 2<<20 || c.WebMaxChars < 100 || c.WebMaxChars > 20000 || c.HistoryMaxScanMB < 1 || c.HistoryMaxScanMB > 64 {
+	if c.MaxRounds < 1 || c.MaxRounds > 12 || c.MaxCalls < 1 || c.MaxCalls > 20 || c.WebTimeoutMS < 100 || c.WebTimeoutMS > 20000 || c.WebMaxBytes < 1024 || c.WebMaxBytes > 2<<20 || c.WebMaxChars < 100 || c.WebMaxChars > 20000 || c.HistoryMaxScanMB < 1 || c.HistoryMaxScanMB > 64 {
 		return errors.New("invalid assistant_tools limits")
 	}
 	if _, err := time.LoadLocation(c.Timezone); err != nil {
